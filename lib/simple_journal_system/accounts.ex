@@ -4,6 +4,7 @@ defmodule SimpleJournalSystem.Accounts do
   alias SimpleJournalSystem.Repo
   alias SimpleJournalSystem.Accounts.User
   alias SimpleJournalSystem.Accounts.UserToken
+  alias SimpleJournalSystem.Accounts.DeviceBinding
   alias SimpleJournalSystem.Accounts.UserGroup
   alias SimpleJournalSystem.Accounts.UserGroupSetting
   alias SimpleJournalSystem.Accounts.UserGroupStage
@@ -151,6 +152,215 @@ defmodule SimpleJournalSystem.Accounts do
 
   def change_user_registration(%User{} = user, attrs) do
     User.registration_changeset(user, attrs)
+  end
+
+  ## API registration and device binding
+
+  @doc """
+  Returns the default self-registration group for a journal.
+
+  OJS assigns new users to the default Reader group when they register in a
+  journal context. The group must be explicitly configured as default and
+  permit self-registration.
+  """
+  def get_self_registration_group(journal_id, role_id \\ Roles.reader()) do
+    Repo.one(
+      from g in UserGroup,
+        where:
+          g.context_id == ^journal_id and g.role_id == ^role_id and g.is_default == 1 and
+            g.permit_self_registration == 1,
+        order_by: g.user_group_id,
+        limit: 1
+    )
+  end
+
+  @doc """
+  Registers an API user atomically.
+
+  The transaction creates the user, stores profile fields in `user_settings`,
+  enrolls the user into the journal's default self-registration group, binds
+  the device, and issues a session token. Any failure rolls back all changes.
+  """
+  def register_api_user(attrs) do
+    attrs = Map.new(attrs)
+
+    with {:ok, journal} <- fetch_api_journal(attrs),
+         {:ok, group} <- fetch_self_registration_group(journal),
+         {:ok, device_id} <- fetch_device_id(attrs) do
+      user_attrs =
+        Map.take(attrs, [
+          "username",
+          "email",
+          "password",
+          "password_confirmation",
+          "country"
+        ])
+
+      locale = journal.primary_locale || "en"
+
+      multi =
+        Ecto.Multi.new()
+        |> Ecto.Multi.run(:device, fn _repo, _changes ->
+          case get_device_binding_by_device_id(device_id) do
+            nil -> {:ok, nil}
+            _binding -> {:error, :device_already_bound}
+          end
+        end)
+        |> Ecto.Multi.run(:user, fn _repo, _changes ->
+          register_user(user_attrs)
+        end)
+        |> Ecto.Multi.run(:profile, fn _repo, %{user: user} ->
+          put_registration_profile(user, attrs, locale)
+        end)
+        |> Ecto.Multi.run(:group, fn _repo, %{user: user} ->
+          enroll_user(user.user_id, group.user_group_id, user.user_id)
+        end)
+        |> Ecto.Multi.insert(:device_binding, fn %{user: user} ->
+          %DeviceBinding{}
+          |> DeviceBinding.changeset(%{device_id: device_id, email: user.email})
+          |> Ecto.Changeset.put_change(:user_id, user.user_id)
+        end)
+        |> Ecto.Multi.run(:token, fn _repo, %{user: user} ->
+          {:ok, generate_user_session_token(user)}
+        end)
+
+      case Repo.transaction(multi) do
+        {:ok, %{user: user, token: token}} ->
+          {:ok, %{user: user, token: token, group: group, journal: journal}}
+
+        {:error, _step, reason, _changes} ->
+          {:error, reason}
+      end
+    end
+  end
+
+  @doc """
+  Gets a device binding by its device identifier.
+  """
+  def get_device_binding_by_device_id(device_id) when is_binary(device_id) do
+    Repo.one(from d in DeviceBinding, where: d.device_id == ^device_id)
+  end
+
+  @doc """
+  Binds a device to a user on login.
+
+  A device that is already bound to another user cannot be reused. If the
+  device is not bound yet, it is bound to the given user.
+  """
+  def bind_device(%User{} = user, device_id, email \\ nil) do
+    Repo.transaction(fn ->
+      case get_device_binding_by_device_id(device_id) do
+        nil ->
+          %DeviceBinding{}
+          |> DeviceBinding.changeset(%{device_id: device_id, email: email || user.email})
+          |> Ecto.Changeset.put_change(:user_id, user.user_id)
+          |> Repo.insert()
+          |> case do
+            {:ok, binding} -> binding
+            {:error, changeset} -> Repo.rollback({:device_binding_failed, changeset})
+          end
+
+        %DeviceBinding{user_id: user_id} = binding when user_id == user.user_id ->
+          binding
+
+        _binding ->
+          Repo.rollback(:device_already_bound)
+      end
+    end)
+  end
+
+  @doc """
+  Returns profile fields for API responses, preferring the given locale.
+  """
+  def get_api_profile(%User{} = user, preferred_locale \\ "en") do
+    values =
+      Repo.all(
+        from us in UserSetting,
+          where: us.user_id == ^user.user_id,
+          order_by: us.user_setting_id
+      )
+      |> Enum.group_by(& &1.setting_name)
+      |> Enum.into(%{}, fn {name, settings} ->
+        preferred = Enum.find(settings, &(&1.locale == preferred_locale))
+        {name, (preferred || hd(settings)).setting_value}
+      end)
+
+    %{
+      given_name: values["givenName"],
+      family_name: values["familyName"],
+      affiliation: values["affiliation"],
+      country: values["country"] || user.country
+    }
+  end
+
+  defp fetch_api_journal(%{"journal_path" => path}) when is_binary(path) do
+    case Journals.get_enabled_journal_by_path(path) do
+      nil -> {:error, :journal_not_found}
+      journal -> {:ok, journal}
+    end
+  end
+
+  defp fetch_api_journal(%{"journal_id" => journal_id}) when is_binary(journal_id) do
+    case Integer.parse(journal_id) do
+      {id, ""} -> fetch_api_journal(%{"journal_id" => id})
+      _ -> {:error, :journal_not_found}
+    end
+  end
+
+  defp fetch_api_journal(%{"journal_id" => journal_id}) when is_integer(journal_id) do
+    case Journals.get_journal(journal_id) do
+      %Journal{enabled: 1} = journal -> {:ok, journal}
+      _ -> {:error, :journal_not_found}
+    end
+  end
+
+  defp fetch_api_journal(_attrs), do: {:error, :journal_required}
+
+  defp fetch_self_registration_group(journal) do
+    case get_self_registration_group(journal.journal_id) do
+      nil -> {:error, :self_registration_not_permitted}
+      group -> {:ok, group}
+    end
+  end
+
+  defp fetch_device_id(attrs) do
+    case Map.get(attrs, "device_id") do
+      device_id when is_binary(device_id) ->
+        case String.trim(device_id) do
+          "" -> {:error, :device_id_required}
+          value -> {:ok, value}
+        end
+
+      _ ->
+        {:error, :device_id_required}
+    end
+  end
+
+  defp put_registration_profile(user, attrs, locale) do
+    profile_fields = [
+      {"givenName", "given_name"},
+      {"familyName", "family_name"},
+      {"affiliation", "affiliation"}
+    ]
+
+    Enum.reduce_while(profile_fields, {:ok, user}, fn {setting_name, attr_name}, {:ok, user} ->
+      case Map.get(attrs, attr_name) do
+        value when is_binary(value) and value != "" ->
+          case UserSetting.changeset(%UserSetting{}, %{
+                 user_id: user.user_id,
+                 locale: locale,
+                 setting_name: setting_name,
+                 setting_value: value
+               })
+               |> Repo.insert() do
+            {:ok, _setting} -> {:cont, {:ok, user}}
+            {:error, changeset} -> {:halt, {:error, changeset}}
+          end
+
+        _ ->
+          {:cont, {:ok, user}}
+      end
+    end)
   end
 
   ## Password updates

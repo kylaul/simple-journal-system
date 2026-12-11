@@ -71,6 +71,10 @@ defmodule SimpleJournalSystemWeb.Router do
     plug :accepts, ["json"]
   end
 
+  pipeline :api_auth do
+    plug SimpleJournalSystemWeb.Plugs.ApiAuth
+  end
+
   scope "/", SimpleJournalSystemWeb do
     pipe_through :browser
 
@@ -108,10 +112,20 @@ defmodule SimpleJournalSystemWeb.Router do
     end
   end
 
-  # Other scopes may use custom stacks.
-  # scope "/api", SimpleJournalSystemWeb do
-  #   pipe_through :api
-  # end
+  # Public JSON API. Browser and LiveView routes above are left untouched.
+  scope "/api/v1", SimpleJournalSystemWeb.Api do
+    pipe_through :api
+
+    post "/register", AuthController, :register
+    post "/login", AuthController, :login
+  end
+
+  scope "/api/v1", SimpleJournalSystemWeb.Api do
+    pipe_through [:api, :api_auth]
+
+    get "/me", AuthController, :me
+    delete "/logout", AuthController, :logout
+  end
 
   # Enable LiveDashboard and Swoosh mailbox preview in development
   if Application.compile_env(:simple_journal_system, :dev_routes) do

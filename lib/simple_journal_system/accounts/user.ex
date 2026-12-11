@@ -72,13 +72,12 @@ defmodule SimpleJournalSystem.Accounts.User do
       :remember_token
     ])
     |> validate_required([:username, :email])
-    |> unique_constraint(:username, name: :users_username)
-    |> unique_constraint(:email, name: :users_email)
+    |> put_unique_constraints()
   end
 
   def registration_changeset(user, attrs) do
     user
-    |> cast(attrs, [:username, :email, :password, :password_confirmation])
+    |> cast(attrs, [:username, :email, :password, :password_confirmation, :country])
     |> validate_required([:username, :email, :password])
     |> validate_length(:username, min: 3, max: 32)
     |> validate_format(:email, ~r/^[^\s@]+@[^\s@]+\.[^\s@]+$/,
@@ -86,10 +85,17 @@ defmodule SimpleJournalSystem.Accounts.User do
     )
     |> validate_confirmation(:password, message: "tidak sama dengan password")
     |> validate_length(:password, min: 6)
-    |> unique_constraint(:username, name: :users_username)
-    |> unique_constraint(:email, name: :users_email)
+    |> put_unique_constraints()
     |> put_password_hash()
     |> put_default_values()
+  end
+
+  defp put_unique_constraints(changeset) do
+    changeset
+    |> unique_constraint(:username, name: :users_username)
+    |> unique_constraint(:username, name: :users_username_unique)
+    |> unique_constraint(:email, name: :users_email)
+    |> unique_constraint(:email, name: :users_email_unique)
   end
 
   defp put_password_hash(
